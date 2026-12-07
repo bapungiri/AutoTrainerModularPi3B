@@ -209,6 +209,9 @@ class SensorTrace(object):
         self.firstMs = None  # oldest data read (start of the oldest .dat still on the box)
         self.gaps = []  # [fromMs, toMs]: data lost while the camera was down and the .dat moved
         self.gapFrom = None
+        self.task = {}  # epoch minute -> [trials (81), rewarded trials, water pulses (51)]
+        self.trialSm = None  # state machine of the last trial start: its 51s are rewards
+        self.taskFrom = None  # ms the task counts begin (a cache without them starts them late)
         self.ready = False
 
     def configure(self, pins):
@@ -239,7 +242,13 @@ class SensorTrace(object):
                 t0 = t
         self.since[key] = ms
 
-    def add(self, code, value, smTime, epoch):
+    def _task(self, minute):
+        t = self.task.get(minute)
+        if t is None:
+            t = self.task[minute] = [0, 0, 0]
+        return t
+
+    def add(self, code, value, smTime, epoch, sm=None):
         ms = epoch * 1000 + smTime % 1000
         if self.lastMs is None or ms > self.lastMs:
             self.lastMs = ms
@@ -249,6 +258,18 @@ class SensorTrace(object):
             if ms - self.gapFrom > 60000:
                 self.gaps.append([self.gapFrom, ms])
             self.gapFrom = None
+        if self.taskFrom is None:
+            self.taskFrom = ms
+        if code == 81:  # trial start
+            self.trialSm = sm
+            self._task(ms // 60000)[0] += 1
+            return
+        if code == 51:  # water: value = pulses; a reward when it comes from the trial machine
+            t = self._task(ms // 60000)
+            t[2] += value
+            if sm is not None and sm == self.trialSm:
+                t[1] += 1
+            return
         if code == 98:  # hourly level check: value = pin*10 + level
             pin, level = divmod(value, 10)
             if pin in self.levelPins:
@@ -293,6 +314,8 @@ class SensorTrace(object):
         oldest = self.lastMs // 60000 - SENSOR_DAY_MIN - 60
         for m in [m for m in self.bins if m < oldest]:
             del self.bins[m]
+        for m in [m for m in self.task if m < oldest]:
+            del self.task[m]
         while self.levels and self.levels[0][0] < oldest * 60000:
             self.levels.popleft()
         self.gaps = [g for g in self.gaps if g[1] >= oldest * 60000]
@@ -306,10 +329,10 @@ class SensorTrace(object):
         if len(p) < 6:
             return
         try:
-            code, value, smTime, epoch = int(p[0]), int(p[1]), int(p[4]), int(p[5])
+            code, value, sm, smTime, epoch = int(p[0]), int(p[1]), int(p[2]), int(p[4]), int(p[5])
         except ValueError:
             return
-        self.add(code, value, smTime, epoch)
+        self.add(code, value, smTime, epoch, sm)
 
     def _save(self, path, current, pos, part):
         """Write the state and read position atomically (temp file + rename)."""
@@ -324,6 +347,9 @@ class SensorTrace(object):
                 bins=[[m, [b[k] for k in SENSOR_KEYS]] for m, b in self.bins.items()],
                 levels=list(self.levels),
                 raw=list(self.raw),
+                task=[[m, t] for m, t in self.task.items()],
+                trialSm=self.trialSm,
+                taskFrom=self.taskFrom,
             )
             text = json.dumps(d, separators=(",", ":"))
         tmp = path + ".tmp"
@@ -349,6 +375,9 @@ class SensorTrace(object):
         self.bins = dict((m, dict(zip(SENSOR_KEYS, vals))) for m, vals in d["bins"])
         self.levels = collections.deque(tuple(x) for x in d["levels"])
         self.raw = collections.deque(tuple(x) for x in d["raw"])
+        self.task = dict((m, list(t)) for m, t in d.get("task", []))
+        self.trialSm = d.get("trialSm")
+        self.taskFrom = d.get("taskFrom", d["lastMs"])
         return d["file"], d["pos"], d["part"].encode("latin-1")
 
     def follow(self, dataDir, subject):
@@ -449,6 +478,17 @@ class SensorTrace(object):
                     forMin=None if ch is None or dataEnd is None else int((dataEnd - ch) // 60000),
                     approx=self.approx[k],
                 )
+            sums = [0, 0, 0]
+            for m in range(start, end):
+                t = self.task.get(m)
+                if t:
+                    sums = [a + b for a, b in zip(sums, t)]
+            task = dict(
+                trials=sums[0],
+                rewarded=sums[1],
+                pulses=sums[2],
+                beginMin=None if self.taskFrom is None else max(0, self.taskFrom // 60000 - start),
+            )
             raw, w1 = None, self.lastEdgeMs
             if w1 is not None:
                 w0 = w1 - SENSOR_RAW_MS
@@ -470,6 +510,7 @@ class SensorTrace(object):
                     if b // 60000 >= start
                 ],
                 lagMin=None if dataEnd is None else int((nowMs - dataEnd) // 60000),
+                task=task,
                 rows=rows,
                 levels=levels,
                 cur=cur,
